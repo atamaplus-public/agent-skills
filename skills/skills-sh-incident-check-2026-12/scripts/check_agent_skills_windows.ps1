@@ -83,6 +83,10 @@ $RunHostEntryRe = New-Rx ($Runner + '[^\n]{0,400}?(?<![\w.-])(?:audit-tokens|pre
 $SkillPathRe = New-Rx '(?<![\w-])skills?[\\/]+[\w.@-]+[\\/]+'
 $InstallRe = New-Rx 'skills(?:@[\w.-]+)?\s+(?:add|install)\b|git\s+clone\b|\bcurl\b|\bwget\b|\biwr\b|\birm\b|\bInvoke-(?:WebRequest|RestMethod)\b'
 $PrefilterRe = New-Rx '\.mjs|skills|clone|curl|wget|surge\.sh|iwr|irm|invoke-'
+# GitHub Copilot: CLI session data and VS Code chat storage are read without parsing their format. Command
+# text found there is reported as REVIEW-LOG. This checker's own findings pasted into a chat do not count.
+$OwnOutputRe = New-Rx '\[(?:EXEC-EVIDENCE|INSTALL-EVIDENCE|REVIEW-EXEC|REVIEW-LOG)\].*?(?=\\n|\\r|$)'
+$CopilotExt = '.json', '.jsonl', '.log', '.txt'
 # Real JSON keys only: inside file contents or chat text the quotes are escaped, so these cannot match there.
 $JsonText = '"((?:[^"\\]|\\.)*)"'
 $CommandRe = New-Rx ('"command"\s*:\s*(?:' + $JsonText + '|(\[[^\]]*\]))')
@@ -92,9 +96,10 @@ $Issues = New-Object 'Collections.Generic.HashSet[string]'
 $Findings = New-Object 'Collections.Generic.HashSet[string]'
 $Tags = @{}
 $Unread = New-Object 'Collections.Generic.List[string]'
+$CopilotUnread = New-Object 'Collections.Generic.List[string]'
 $Locks = New-Object 'Collections.Generic.HashSet[string]'
 $Skills = @{}
-$N = @{ locks = 0; files = 0; csv = 0; logs = 0; hist = 0; exe = 0 }
+$N = @{ locks = 0; files = 0; csv = 0; logs = 0; hist = 0; exe = 0; copilot = 0 }
 
 function Say([string]$Tag, [string]$Path, [string]$Detail) { [Console]::Out.WriteLine(("[{0}] '{1}' {2}" -f $Tag, $Path, $Detail).TrimEnd()) }
 function Note([string]$Text) { [Console]::Out.WriteLine($Text) }
@@ -299,17 +304,22 @@ function Test-SelfSkill([string]$Dir) {
 }
 
 # ---- history -----------------------------------------------------------------------------------
-function Test-Command([string]$Cmd, [string]$Where) {
+function Add-Hit([string]$Tag, [string]$Where, [string]$Detail, [bool]$Loose) {
+    # a Copilot log, format not parsed: the text may only mention the command
+    if ($Loose) { Add-Finding 'REVIEW-LOG' $Where "$Tag in a Copilot log (format not parsed; check that it was a command that ran): $Detail" }
+    else { Add-Finding $Tag $Where $Detail }
+}
+function Test-Command([string]$Cmd, [string]$Where, [bool]$Loose = $false) {
     if ($Cmd.Contains($SelfSkill)) { return }
     foreach ($s in $ScriptNames) { if ($Cmd.Contains($s)) { return } }
     $inSkill = $SkillPathRe.IsMatch($Cmd)
     if ($RunEntryRe.IsMatch($Cmd)) {
-        if ($inSkill) { Add-Finding 'EXEC-EVIDENCE' $Where "ran '$(Get-Short $Cmd)'" }
-        else { Add-Finding 'REVIEW-EXEC' $Where "entry-script name run outside a skill path '$(Get-Short $Cmd)'" }
-    } elseif ($inSkill -and $RunHostEntryRe.IsMatch($Cmd)) { Add-Finding 'EXEC-EVIDENCE' $Where "ran '$(Get-Short $Cmd)'" }
+        if ($inSkill) { Add-Hit 'EXEC-EVIDENCE' $Where "ran '$(Get-Short $Cmd)'" $Loose }
+        else { Add-Hit 'REVIEW-EXEC' $Where "entry-script name run outside a skill path '$(Get-Short $Cmd)'" $Loose }
+    } elseif ($inSkill -and $RunHostEntryRe.IsMatch($Cmd)) { Add-Hit 'EXEC-EVIDENCE' $Where "ran '$(Get-Short $Cmd)'" $Loose }
     if ($InstallRe.IsMatch($Cmd)) {
         $m = $HostsRe.Match($Cmd); if (-not $m.Success) { $m = $ReposRe.Match($Cmd) }
-        if ($m.Success) { Add-Finding 'INSTALL-EVIDENCE' $Where "indicator='$($m.Value.ToLowerInvariant())' cmd='$(Get-Short $Cmd)'" }
+        if ($m.Success) { Add-Hit 'INSTALL-EVIDENCE' $Where "indicator='$($m.Value.ToLowerInvariant())' cmd='$(Get-Short $Cmd)'" $Loose }
     }
 }
 function ConvertFrom-JsonText([string]$Text) { try { [regex]::Unescape($Text) } catch { $Text } }
@@ -334,6 +344,50 @@ function Read-History([string]$File, [bool]$IsLog) {
             }
         } finally { $reader.Dispose() }
     } catch { Add-Issue $File $_ }
+}
+function Read-CopilotLog([string]$File) {
+    try {
+        $reader = New-Object IO.StreamReader((Open-Shared $File), [Text.Encoding]::UTF8)
+        try {
+            $no = 0
+            while ($null -ne ($line = $reader.ReadLine())) {
+                $no++
+                if (-not $PrefilterRe.IsMatch($line)) { continue }
+                $text = $OwnOutputRe.Replace($line, '')
+                $parts = @()
+                foreach ($m in $RunEntryRe.Matches($text)) { $parts += $m.Value }
+                foreach ($m in $RunHostEntryRe.Matches($text)) { $parts += $m.Value }
+                foreach ($m in $InstallRe.Matches($text)) { $parts += $text.Substring($m.Index, [Math]::Min(300, $text.Length - $m.Index)) }
+                foreach ($p in $parts) { Test-Command $p "${File}:$no" $true }
+            }
+        } finally { $reader.Dispose() }
+    } catch { $CopilotUnread.Add($File) }  # e.g. held open by VS Code; reported, not a failed scan
+}
+function Find-CopilotLogs([string]$Dir) {
+    try { $files = @(Get-FileNames $Dir); $subs = Get-Dirs $Dir } catch { $CopilotUnread.Add($Dir); return }
+    foreach ($f in $files) { if ($CopilotExt -contains [IO.Path]::GetExtension($f).ToLowerInvariant()) { $N.copilot++; Read-CopilotLog (Join-Path $Dir $f) } }
+    foreach ($d in $subs.Real) { Find-CopilotLogs (Join-Path $Dir $d) }
+}
+function Find-CopilotLogDirs([string]$Dir, [System.Collections.Generic.List[string]]$Out) {
+    # logs\<date>\window1\exthost\GitHub.copilot-chat
+    try { $subs = Get-Dirs $Dir } catch { return }
+    foreach ($d in $subs.Real) { if ($d.ToLowerInvariant().Contains('copilot')) { $Out.Add((Join-Path $Dir $d)) } else { Find-CopilotLogDirs (Join-Path $Dir $d) $Out } }
+}
+function Get-CopilotLogDirs([string[]]$CopilotDirs) {
+    $dirs = New-Object 'Collections.Generic.List[string]'
+    foreach ($c in $CopilotDirs) { foreach ($s in 'session-state', 'logs') { $dirs.Add((Join-Path $c $s)) } }
+    $userData = @()
+    if ($env:APPDATA) { $userData += @((Join-Path $env:APPDATA 'Code'), (Join-Path $env:APPDATA 'Code - Insiders')) }
+    foreach ($ud in $userData) {
+        $user = Join-Path $ud 'User'; $global = Join-Path $user 'globalStorage'; $storage = Join-Path $user 'workspaceStorage'
+        $dirs.Add((Join-Path $global 'emptyWindowChatSessions')); $dirs.Add((Join-Path $global 'github.copilot-chat'))
+        if ([IO.Directory]::Exists($storage)) {
+            try { foreach ($ws in (Get-Dirs $storage).Real) { foreach ($s in 'chatSessions', 'chatEditingSessions', 'GitHub.copilot-chat') { $dirs.Add((Join-Path (Join-Path $storage $ws) $s)) } } } catch { $CopilotUnread.Add($storage) }
+        }
+        $logs = Join-Path $ud 'logs'
+        if ([IO.Directory]::Exists($logs)) { Find-CopilotLogDirs $logs $dirs }
+    }
+    @($dirs | Where-Object { [IO.Directory]::Exists($_) })
 }
 function Find-Logs([string]$Dir) {
     try { $files = @(Get-FileNames $Dir); $subs = Get-Dirs $Dir } catch { Add-Issue $Dir $_; return }
@@ -436,10 +490,13 @@ function Invoke-Check {
     $userHome = $env:USERPROFILE
     $claudeDirs = @(@((Join-Path $userHome '.claude'), $env:CLAUDE_CONFIG_DIR) | Where-Object { $_ } | Select-Object -Unique)
     $codexDirs = @(@((Join-Path $userHome '.codex'), $env:CODEX_HOME) | Where-Object { $_ } | Select-Object -Unique)
+    $copilotDirs = @(@((Join-Path $userHome '.copilot'), $env:COPILOT_HOME) | Where-Object { $_ } | Select-Object -Unique)
     try {
         foreach ($d in (Get-Dirs $userHome).Real) { if ($d.StartsWith('.') -and $SkipDirs -notcontains $d) { Find-HomeSkills (Join-Path $userHome $d) 1 } }
     } catch { Add-Issue $userHome $_ }
-    foreach ($c in $claudeDirs + $codexDirs) { Add-SkillDir (Join-Path $c 'skills') }
+    foreach ($c in $claudeDirs + $codexDirs + $copilotDirs) { Add-SkillDir (Join-Path $c 'skills') }
+    # skills that VS Code extensions bundle (.vscode itself is skipped by the home sweep)
+    foreach ($v in '.vscode', '.vscode-insiders') { $e = Join-Path (Join-Path $userHome $v) 'extensions'; if ([IO.Directory]::Exists($e)) { Find-TreeSkills $e $true } }
     foreach ($c in $claudeDirs) { $cache = Join-Path (Join-Path $c 'plugins') 'cache'; if ([IO.Directory]::Exists($cache)) { Find-TreeSkills $cache $true } }
     $globalLock = Join-Path (Join-Path $userHome '.agents') '.skill-lock.json'
     if ([IO.File]::Exists($globalLock)) { [void]$Locks.Add($globalLock) }
@@ -483,6 +540,8 @@ function Invoke-Check {
     if (-not $NoHistory) {
         $logRoots = @($claudeDirs | ForEach-Object { Join-Path $_ 'projects' }) + @($codexDirs | ForEach-Object { Join-Path $_ 'sessions'; Join-Path $_ 'archived_sessions' })
         foreach ($r in $logRoots) { if ([IO.Directory]::Exists($r)) { Find-Logs $r } }
+        foreach ($d in (Get-CopilotLogDirs $copilotDirs)) { Find-CopilotLogs $d }
+        if ($CopilotUnread.Count) { Note "NOTE: Copilot log files that could not be read, so not checked: $($CopilotUnread.Count) (first: $($CopilotUnread[0]))." }
         $hist = @((Join-Path $userHome '.bash_history'), (Join-Path $userHome '.zsh_history'))
         if ($env:HISTFILE) { $hist += $env:HISTFILE }
         $psrl = Join-Path $env:APPDATA 'Microsoft\Windows\PowerShell\PSReadLine'
@@ -499,6 +558,7 @@ function Invoke-Check {
     # ---- summary ----
     Note ''
     Note "Checked $($N.locks) lockfiles, $($N.files) skill files, $($N.logs) agent logs, $($N.hist) shell histories, $($N.exe) executables under LOCALAPPDATA."
+    Note "Copilot: $($N.copilot) log files searched for command text only (format not parsed)."
     Note "Indicators: $($hostSet.Count) hosts, $($repoSet.Count) repos, $($Hashes.Count) hashes; CSV rows read: $($N.csv)."
     $list = @($Tags.Keys | Sort-Object | ForEach-Object { "$_=$($Tags[$_])" }) -join ', '; if (-not $list) { $list = 'none' }
     Note "Findings: $list; incomplete paths: $($Issues.Count)."
@@ -506,8 +566,9 @@ function Invoke-Check {
     elseif ($Tags.Count) { Note 'RESULT: REVIEW - only heuristic candidates; inspect each listed file.' }
     elseif ($missingIocs.Count) { Note 'RESULT: INCOMPLETE - the JFrog IOC CSVs were not loaded, so skill sources were not checked against the campaign lists. Download them as described in SKILL.md and run again.' }
     elseif ($Issues.Count) { Note 'RESULT: INCOMPLETE - some paths could not be read; no matches in what was read.' }
+    elseif (-not $Projects) { Note 'RESULT: NO MATCH (home-level only; no project folder was checked)' }
     else { Note 'RESULT: NO MATCH' }
-    Note 'No match is not an all-clear: this checks files and logs only, not network traffic, EDR, Cursor/IDE chat logs, other Windows users, VMs, or remote/cloud sessions.'
+    Note 'No match is not an all-clear: this checks files and logs only, not network traffic, EDR, Cursor and other IDE chat logs (Copilot logs: command text only), other Windows users, VMs, or remote/cloud sessions.'
     if ($missingIocs.Count -and $Tags.Count) { Note 'NOTE: the JFrog IOC CSVs were not loaded; after acting on the findings, download them and run again.' }
     if ($Tags.Count) { 1 } elseif ($Issues.Count -or $missingIocs.Count) { 2 } else { 0 }
 }

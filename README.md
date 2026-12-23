@@ -5,7 +5,7 @@
 An agent skill that checks, read-only, whether a Mac or Windows machine has installed or run a malicious skill from the LeaderboardCoup campaign on skills.sh (reported by JFrog on 2026-12-21). The instructions are in Japanese.
 
 - 対象: Mac、Windows（WSL を含む）
-- 点検するもの: スキルの置き場所、`npx skills` のロックファイル、Claude Code / Codex の実行ログ、シェル履歴。Windows では、落とされた実行ファイルと起動の痕跡（レジストリ、Prefetch）も見ます。
+- 点検するもの: スキルの置き場所（GitHub Copilot と VS Code 拡張機能のスキルを含む）、`npx skills` のロックファイル、Claude Code / Codex の実行ログ、GitHub Copilot のログ（Copilot CLI と VS Code のチャット。形式は解析せず、コマンドらしい文字列を探して要確認として出します）、シェル履歴。Windows では、落とされた実行ファイルと起動の痕跡（レジストリ、Prefetch）も見ます。
 - 読み取りだけで、ファイルの変更や削除はしません。点検スクリプトはネットワークに出ません（点検の前に JFrog の IOC 一覧を取得するときだけ通信します）。
 - 一致がなくても、安全が保証されるわけではありません。見ていない範囲は `SKILL.md` の「点検の範囲外」にあります。
 
