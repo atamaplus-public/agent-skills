@@ -92,6 +92,62 @@ SKILL_PATH_RE = re.compile(r"(?<![\w-])skills?/[\w.@-]+/", re.I)
 INSTALL_RE = re.compile(r"skills(?:@[\w.-]+)?\s+(?:add|install)\b|git\s+clone\b|\bcurl\b|\bwget\b", re.I)
 
 
+# GitHub Copilot. Personal skills in ~/.copilot/skills are found by the home sweep; $COPILOT_HOME/skills
+# and skills bundled in VS Code extensions are added explicitly. Copilot CLI session data and VS Code chat
+# storage are read too, but their formats are not parsed: each line is searched for command text, and a
+# hit is reported as REVIEW-LOG instead of EXEC-EVIDENCE / INSTALL-EVIDENCE.
+VSCODE_EXT_DIRS = (".vscode/extensions", ".vscode-insiders/extensions", ".vscode-server/extensions",
+                   ".vscode-server-insiders/extensions")
+COPILOT_LOG_SUFFIXES = {".json", ".jsonl", ".log", ".txt"}
+# This checker's own findings, pasted into a chat log, must not count again. In JSON a line ends at "\n".
+OWN_OUTPUT_RE = re.compile(r"\[(?:EXEC-EVIDENCE|INSTALL-EVIDENCE|REVIEW-EXEC|REVIEW-LOG)\].*?(?=\\n|\\r|$)")
+
+
+def vscode_user_dirs(home):
+    """VS Code user-data roots (stable and Insiders, plus the remote server used by WSL and SSH)."""
+    if sys.platform == "darwin":
+        base = home / "Library" / "Application Support"
+    elif os.name == "nt":
+        base = Path(os.environ.get("APPDATA") or home / "AppData" / "Roaming")
+    else:
+        base = home / ".config"
+    return [base / "Code", base / "Code - Insiders", home / ".vscode-server" / "data",
+            home / ".vscode-server-insiders" / "data"]
+
+
+def copilot_log_dirs(home, copilot_dirs):
+    """Copilot CLI session data and VS Code chat storage that exist on this machine."""
+    dirs = [c / sub for c in copilot_dirs for sub in ("session-state", "logs")]
+    for user_data in vscode_user_dirs(home):
+        dirs += [user_data / "User" / "globalStorage" / "emptyWindowChatSessions",
+                 user_data / "User" / "globalStorage" / "github.copilot-chat"]
+        storage = user_data / "User" / "workspaceStorage"
+        try:
+            workspaces = sorted(storage.iterdir()) if storage.is_dir() else []
+        except OSError:
+            workspaces = []
+        for ws in workspaces:
+            dirs += [ws / "chatSessions", ws / "chatEditingSessions", ws / "GitHub.copilot-chat"]
+        logs = user_data / "logs"  # logs/<date>/window1/exthost/GitHub.copilot-chat/
+        if logs.is_dir():
+            for current, subs, _ in os.walk(logs, followlinks=False):
+                for d in tuple(subs):
+                    if "copilot" in d.lower():
+                        dirs.append(Path(current) / d)
+                        subs.remove(d)
+    return [d for d in dirs if d.is_dir()]
+
+
+def loose_commands(text, install_re):
+    """Command-like pieces of a log line whose format is not parsed."""
+    text = OWN_OUTPUT_RE.sub("", text)
+    for rx in (RUN_ENTRY_RE, RUN_HOST_ENTRY_RE):
+        for m in rx.finditer(text):
+            yield m.group(0)
+    for m in install_re.finditer(text):
+        yield text[m.start():m.start() + 300]
+
+
 def say(tag, path, detail=""):
     print(f"[{tag}] {str(path)!r}" + (f" {detail}" if detail else ""))
 
@@ -189,7 +245,7 @@ def main():
     findings = {}
     locks = set()
     skills = {}
-    counts = {"locks": 0, "files": 0, "csv": 0, "csv_hosts": 0, "csv_repos": 0, "logs": 0, "hist": 0}
+    counts = {"locks": 0, "files": 0, "csv": 0, "csv_hosts": 0, "csv_repos": 0, "logs": 0, "hist": 0, "copilot": 0}
 
     def issue(path, error):
         issues.add(str(path))
@@ -325,8 +381,12 @@ def main():
 
     claude_dirs = env_dirs(home / ".claude", "CLAUDE_CONFIG_DIR")
     codex_dirs = env_dirs(home / ".codex", "CODEX_HOME")
-    for conf in claude_dirs + codex_dirs:
+    copilot_dirs = env_dirs(home / ".copilot", "COPILOT_HOME")
+    for conf in claude_dirs + codex_dirs + copilot_dirs:
         scan_skill_dir(conf / "skills")
+    for rel in VSCODE_EXT_DIRS:  # skills that VS Code extensions bundle (~/.vscode is skipped by the sweep)
+        if (home / rel).is_dir():
+            discover_tree(home / rel, plugins=True)
     for conf in claude_dirs:
         plugin_cache = conf / "plugins" / "cache"
         if plugin_cache.is_dir():
@@ -450,22 +510,31 @@ def main():
                     finding("REVIEW-PATTERN", f, f"{label} {review} heuristic only")
 
     # ---- execution / installation history ------------------------------------------------------
-    def check_command(cmd, where):
+    def check_command(cmd, where, loose=False):
         if SCRIPT_NAME in cmd or SELF_SKILL in cmd:
             return
+
+        def hit(tag, detail):
+            if loose:  # a Copilot log, format not parsed: the text may only mention the command
+                finding("REVIEW-LOG", where, f"{tag} in a Copilot log (format not parsed; check that it was a command "
+                                             f"that ran): {detail}")
+            else:
+                finding(tag, where, detail)
+
         m = RUN_ENTRY_RE.search(cmd)
         if m:
             if SKILL_PATH_RE.search(cmd):
-                finding("EXEC-EVIDENCE", where, f"ran {cmd.strip()[:160]!r}")
+                hit("EXEC-EVIDENCE", f"ran {cmd.strip()[:160]!r}")
             else:
-                finding("REVIEW-EXEC", where, f"entry-script name run outside a skill path {cmd.strip()[:160]!r}")
+                hit("REVIEW-EXEC", f"entry-script name run outside a skill path {cmd.strip()[:160]!r}")
         elif RUN_HOST_ENTRY_RE.search(cmd) and SKILL_PATH_RE.search(cmd):
-            finding("EXEC-EVIDENCE", where, f"ran {cmd.strip()[:160]!r}")
+            hit("EXEC-EVIDENCE", f"ran {cmd.strip()[:160]!r}")
         if INSTALL_RE.search(cmd):
             ind = hosts_re.search(cmd) or repos_re.search(cmd)
             if ind:
-                finding("INSTALL-EVIDENCE", where, f"indicator={ind.group(0).lower()!r} cmd={cmd.strip()[:160]!r}")
+                hit("INSTALL-EVIDENCE", f"indicator={ind.group(0).lower()!r} cmd={cmd.strip()[:160]!r}")
 
+    copilot_unread = []
     if not args.no_history:
         log_roots = [c / "projects" for c in claude_dirs]
         log_roots += [c / sub for c in codex_dirs for sub in ("sessions", "archived_sessions")]
@@ -493,6 +562,26 @@ def main():
                                     check_command(cmd, f"{f}:{lineno} {stamp}".strip())
                     except OSError as exc:
                         issue(f, exc)
+        for base in copilot_log_dirs(home, copilot_dirs):
+            for current, _, files in os.walk(base, followlinks=False,
+                                             onerror=lambda exc: copilot_unread.append(str(exc.filename))):
+                for name in files:
+                    f = Path(current) / name
+                    if f.suffix.lower() not in COPILOT_LOG_SUFFIXES:
+                        continue
+                    counts["copilot"] += 1
+                    try:
+                        with f.open("rb") as fh:
+                            for lineno, line in enumerate(fh, 1):
+                                if not any(p in line.lower() for p in prefilter):
+                                    continue
+                                for cmd in loose_commands(line.decode("utf-8", errors="replace"), INSTALL_RE):
+                                    check_command(cmd, f"{f}:{lineno}", loose=True)
+                    except OSError:
+                        copilot_unread.append(str(f))  # e.g. held open by VS Code; reported, not a failed scan
+        if copilot_unread:
+            print(f"NOTE: Copilot log files that could not be read, so not checked: {len(copilot_unread)} "
+                  f"(first: {copilot_unread[0]}).")
         hist_files = [home / ".zsh_history", home / ".bash_history", home / ".local/share/fish/fish_history"]
         if os.environ.get("HISTFILE"):
             hist_files.append(Path(os.environ["HISTFILE"]).expanduser())
@@ -520,6 +609,7 @@ def main():
     print()
     print(f"Checked {counts['locks']} lockfiles, {counts['files']} skill files, {counts['logs']} agent logs, "
           f"{counts['hist']} shell histories.")
+    print(f"Copilot: {counts['copilot']} log files searched for command text only (format not parsed).")
     print(f"Indicators: {len(HOSTS)} hosts, {len(REPOS)} repos, {len(HASHES)} hashes; CSV rows read: {counts['csv']} ({counts['csv_hosts']} host, {counts['csv_repos']} repo).")
     print(f"Findings: {dict(sorted(tags.items())) or 'none'}; incomplete paths: {len(issues)}.")
     if strong:
@@ -531,10 +621,12 @@ def main():
               "against the campaign lists. Download them as described in SKILL.md and run again.")
     elif issues:
         print("RESULT: INCOMPLETE - some paths could not be read; no matches in what was read.")
+    elif not roots:
+        print("RESULT: NO MATCH (home-level only; no project folder was checked)")
     else:
         print("RESULT: NO MATCH")
     print("No match is not an all-clear: this checks files and logs only, not network traffic, EDR, "
-          "Cursor/IDE chat logs, VMs, or remote/cloud sessions.")
+          "Cursor and other IDE chat logs (Copilot logs: command text only), VMs, or remote/cloud sessions.")
     if missing_iocs and findings:
         print("NOTE: the JFrog IOC CSVs were not loaded; after acting on the findings, download them and run again.")
     return 1 if findings else (2 if issues or missing_iocs else 0)
